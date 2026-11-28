@@ -1,0 +1,33 @@
+enum JobStatus {
+  QUEUED
+  RUNNING
+  SUCCEEDED
+  FAILED
+  DEAD
+  CANCELLED
+}
+
+/// Durable background work (email outbox now, calibration later). Workers claim rows with
+/// FOR UPDATE SKIP LOCKED and hold a lease while running; a lost lease returns the job to
+/// QUEUED. payload holds ids and enums only, never addresses, names, tokens or free text.
+/// activeKey is "<type>:<dedupeKey>" while the job is QUEUED or RUNNING and NULL afterwards,
+/// so the unique index allows one pending job per key without a partial index.
+model Job {
+  id          String    @id @default(uuid())
+  type        String
+  payload     Json
+  status      JobStatus @default(QUEUED)
+  runAt       DateTime  @default(now()) @db.Timestamptz(3)
+  attempts    Int       @default(0)
+  maxAttempts Int
+  holder      String?
+  leaseUntil  DateTime? @db.Timestamptz(3)
+  activeKey   String?   @unique
+  /// Symbolic failure code (e.g. SMTP_FAILED), never an exception message.
+  lastError   String?
+  createdAt   DateTime  @default(now()) @db.Timestamptz(3)
+  finishedAt  DateTime? @db.Timestamptz(3)
+
+  @@index([status, runAt])
+  @@index([status, finishedAt])
+}

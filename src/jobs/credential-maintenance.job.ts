@@ -10,6 +10,7 @@ import { JobLeaseService } from '../infrastructure/prisma/job-lease.service';
 import { PostgresThrottlerStorage } from '../infrastructure/rate-limit/postgres-throttler.storage';
 import { metrics } from '../infrastructure/observability/metrics';
 import { SecurityEventService } from '../domain/security-events/security-event.service';
+import { JobQueue } from '../infrastructure/jobs/job-queue';
 
 // Longer than one tick needs; frees itself if the holding instance dies mid-run.
 const LEASE_MS = 10 * 60 * 1000;
@@ -25,6 +26,7 @@ export class CredentialMaintenanceJob {
 		private readonly leases: JobLeaseService,
 		private readonly rateLimits: PostgresThrottlerStorage,
 		private readonly securityEvents: SecurityEventService,
+		private readonly jobs: JobQueue,
 	) {}
 	@Cron('0 * * * * *', {
 		name: 'credential-maintenance',
@@ -56,6 +58,9 @@ export class CredentialMaintenanceJob {
 		await this.purge();
 		await this.rateLimits.purgeExpired();
 		await this.securityEvents.purgeExpired();
+		await this.jobs.purge(
+			this.config.get('JOB_RETENTION_DAYS', { infer: true }),
+		);
 		await this.reconcile();
 		const hour = Number(
 			new Intl.DateTimeFormat('en-GB', {
@@ -105,6 +110,10 @@ export class CredentialMaintenanceJob {
 				await this.storage.remove(key);
 		}
 	}
+	/**
+	 * Queues one email job per due reminder; the worker delivers it with retries (outbox).
+	 * A reminder that already has a pending job is skipped by the job dedupe key.
+	 */
 	async remind(now = new Date()) {
 		const lead = this.config.get('CREDENTIAL_REMINDER_LEAD_DAYS', {
 			infer: true,
@@ -113,7 +122,6 @@ export class CredentialMaintenanceJob {
 			where: {
 				deliveredAt: null,
 				attempts: { lt: 5 },
-				OR: [{ leaseUntil: null }, { leaseUntil: { lte: now } }],
 				revision: {
 					status: 'APPROVED',
 					expiresAt: {
@@ -122,71 +130,53 @@ export class CredentialMaintenanceJob {
 					},
 				},
 			},
-			include: {
-				revision: { include: { expert: { include: { user: true } } } },
-			},
+			select: { id: true },
 			orderBy: { id: 'asc' },
 			take: 100,
 		});
-		for (const row of rows) {
-			const lease = new Date(now.getTime() + 120000);
-			const claim = await this.prisma.credentialReminder.updateMany({
-				where: {
-					id: row.id,
-					deliveredAt: null,
-					attempts: { lt: 5 },
-					OR: [{ leaseUntil: null }, { leaseUntil: { lte: now } }],
-				},
-				data: { leaseUntil: lease, attempts: { increment: 1 } },
+		for (const row of rows)
+			await this.jobs.enqueue(
+				this.prisma,
+				'email.send',
+				{ kind: 'CREDENTIAL_REMINDER', reminderId: row.id },
+				{ dedupeKey: `CREDENTIAL_REMINDER:${row.id}` },
+			);
+	}
+
+	/**
+	 * Delivers one reminder from the email job. Re-checks eligibility at send time; a reminder
+	 * that no longer applies is closed without sending. Throws on delivery failure (retried).
+	 */
+	async deliverReminder(reminderId: string): Promise<'sent' | 'skipped'> {
+		const reminder = await this.prisma.credentialReminder.findUnique({
+			where: { id: reminderId },
+			include: {
+				revision: { include: { expert: { include: { user: true } } } },
+			},
+		});
+		if (!reminder || reminder.deliveredAt) return 'skipped';
+		const current = reminder.revision;
+		if (
+			current.status !== 'APPROVED' ||
+			current.expiresAt <= new Date() ||
+			current.expert.user.role !== 'EXPERT' ||
+			!current.expert.user.emailVerifiedAt
+		) {
+			await this.prisma.credentialReminder.updateMany({
+				where: { id: reminder.id, deliveredAt: null },
+				data: { lastFailure: 'NO_LONGER_ELIGIBLE', attempts: 5 },
 			});
-			if (claim.count !== 1) continue;
-			const current = await this.prisma.credentialRevision.findUnique({
-				where: { id: row.revisionId },
-				include: { expert: { include: { user: true } } },
-			});
-			if (
-				!current ||
-				current.status !== 'APPROVED' ||
-				current.expiresAt <= new Date() ||
-				current.expert.user.role !== 'EXPERT' ||
-				!current.expert.user.emailVerifiedAt
-			) {
-				await this.prisma.credentialReminder.updateMany({
-					where: { id: row.id, leaseUntil: lease },
-					data: {
-						lastFailure: 'NO_LONGER_ELIGIBLE',
-						leaseUntil: null,
-						attempts: 5,
-					},
-				});
-				continue;
-			}
-			try {
-				await this.mail.sendCredentialExpiryReminder(
-					current.expert.user.email,
-					current.type,
-					current.expiryDate,
-				);
-				await this.prisma.credentialReminder.updateMany({
-					where: { id: row.id, leaseUntil: lease },
-					data: {
-						deliveredAt: new Date(),
-						leaseUntil: null,
-						lastFailure: null,
-					},
-				});
-			} catch {
-				await this.prisma.credentialReminder.updateMany({
-					where: { id: row.id, leaseUntil: lease },
-					data: {
-						lastFailure: 'DELIVERY_FAILED',
-						leaseUntil: new Date(Date.now() + DAY_MS),
-					},
-				});
-				this.logger.warn(
-					'Credential reminder delivery failed; bounded retry scheduled',
-				);
-			}
+			return 'skipped';
 		}
+		await this.mail.sendCredentialExpiryReminder(
+			current.expert.user.email,
+			current.type,
+			current.expiryDate,
+		);
+		await this.prisma.credentialReminder.updateMany({
+			where: { id: reminder.id, deliveredAt: null },
+			data: { deliveredAt: new Date(), lastFailure: null },
+		});
+		return 'sent';
 	}
 }

@@ -9,7 +9,11 @@ import { ApiRateLimitGuard } from './api/common/rate-limit/api-rate-limit.guard'
 import { ExpertApiModule } from './api/expert/expert-api.module';
 import { HealthModule } from './api/health/health.module';
 import { PublicApiModule } from './api/public/public-api.module';
-import type { RuntimeEnvironment } from './infrastructure/config/environment.config';
+import {
+	appRoleOf,
+	runsJobs,
+	type RuntimeEnvironment,
+} from './infrastructure/config/environment.config';
 import { RuntimeConfigModule } from './infrastructure/config/runtime-config.module';
 import { LoggingModule } from './infrastructure/observability/logging.module';
 import { PostgresThrottlerStorage } from './infrastructure/rate-limit/postgres-throttler.storage';
@@ -49,7 +53,8 @@ import { SecurityEventsModule } from './domain/security-events/security-events.m
 		AccountApiModule,
 		ExpertApiModule,
 		AdminApiModule,
-		JobsModule,
+		// APP_ROLE=api serves HTTP only; all (default) also runs the scheduler and job worker.
+		...(runsJobs(appRoleOf()) ? [JobsModule] : []),
 		// Lets the global rate-limit guard record LOGIN_RATE_LIMITED.
 		SecurityEventsModule,
 	],

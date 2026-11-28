@@ -1,8 +1,10 @@
 import { Module } from '@nestjs/common';
 import { JwtModule } from '@nestjs/jwt';
+import { JobQueueModule } from '../../infrastructure/jobs/job-queue.module';
 import { MailModule } from '../../infrastructure/mail/mail.module';
 import { PrismaModule } from '../../infrastructure/prisma/prisma.module';
 import { SecurityEventsModule } from '../security-events/security-events.module';
+import { AccountEmailService } from './account-email.service';
 import { AuthSessionService } from './auth-session.service';
 import { AuthService } from './auth.service';
 import { UserService } from './user.service';
@@ -19,10 +21,21 @@ export const IDENTITY_JWT_OPTIONS = {} as const;
 	imports: [
 		PrismaModule,
 		MailModule,
+		JobQueueModule,
 		SecurityEventsModule,
 		JwtModule.register(IDENTITY_JWT_OPTIONS),
 	],
-	providers: [AuthService, AuthSessionService, UserService],
-	exports: [AuthService, AuthSessionService, UserService],
+	providers: [
+		AuthService,
+		AuthSessionService,
+		UserService,
+		AccountEmailService,
+	],
+	exports: [
+		AuthService,
+		AuthSessionService,
+		UserService,
+		AccountEmailService,
+	],
 })
 export class IdentityModule {}

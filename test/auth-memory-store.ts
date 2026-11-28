@@ -113,6 +113,29 @@ export function createAuthMemoryStore(password: string) {
 			findUnique: jest.fn(({ where }: { where: { id: string } }) =>
 				Promise.resolve(users.get(where.id) ?? null),
 			),
+			// skipDuplicates: an existing email is left alone and not counted (ON CONFLICT DO NOTHING).
+			createMany: jest.fn(
+				({
+					data,
+				}: {
+					data: Omit<TestUser, 'id' | 'emailVerifiedAt'>[];
+					skipDuplicates?: boolean;
+				}) => {
+					let count = 0;
+					for (const row of data) {
+						if (
+							[...users.values()].some(
+								(u) => u.email === row.email,
+							)
+						)
+							continue;
+						const id = randomUUID();
+						users.set(id, { ...row, id, emailVerifiedAt: null });
+						count++;
+					}
+					return Promise.resolve({ count });
+				},
+			),
 			create: jest.fn(
 				({
 					data,

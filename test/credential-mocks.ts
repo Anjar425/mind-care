@@ -88,6 +88,7 @@ export function createCredentialMocks() {
 		credentialReminder: {
 			create: jest.fn().mockResolvedValue({}),
 			findMany: jest.fn().mockResolvedValue([]),
+			findUnique: jest.fn().mockResolvedValue(null),
 			updateMany: jest.fn().mockResolvedValue({ count: 1 }),
 		},
 		$queryRaw: jest.fn().mockResolvedValue([]),

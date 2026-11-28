@@ -21,6 +21,14 @@ export interface CreateUserInput {
 	emailVerifiedAt?: string;
 }
 
+/** Validated, normalized and hashed sign-up input, ready to be written in a transaction. */
+export interface PreparedRegistration {
+	email: string;
+	name: string;
+	role: UserRole;
+	passwordHash: string;
+}
+
 /** The account a sign-up attempt ended at; never returned to the client (API-001). */
 export interface RegistrationOutcome {
 	created: boolean;

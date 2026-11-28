@@ -84,6 +84,30 @@ services:
       mailpit:
         condition: service_started
 
+  # Optional separate worker (APP_ROLE=worker), e.g. to test the split roles locally. The api
+  # service above runs the worker itself (APP_ROLE=all); set APP_ROLE: api there when you
+  # enable this service, or both process jobs (which is safe, just redundant).
+  # worker:
+  #   build:
+  #     context: .
+  #     target: runtime
+  #   command: ['node', 'dist/jobs/worker/worker.main.js']
+  #   env_file:
+  #     - path: .env
+  #       required: false
+  #   environment:
+  #     NODE_ENV: development
+  #     APP_ROLE: worker
+  #     DATABASE_URL: *database-url
+  #     MAIL_HOST: mailpit
+  #     MAIL_PORT: '1025'
+  #     MAIL_SECURE: 'false'
+  #   volumes:
+  #     - credentials:/app/.private
+  #   depends_on:
+  #     migrate:
+  #       condition: service_completed_successfully
+
 volumes:
   pgdata:
   credentials:

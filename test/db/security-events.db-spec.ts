@@ -4,7 +4,7 @@ import { AuthSessionService } from '../../src/domain/identity/auth-session.servi
 import { AuthService } from '../../src/domain/identity/auth.service';
 import { UserService } from '../../src/domain/identity/user.service';
 import { SecurityEventService } from '../../src/domain/security-events/security-event.service';
-import type { MailService } from '../../src/infrastructure/mail/mail.service';
+import { createOutbox } from './outbox';
 import { requestContext } from '../../src/infrastructure/observability/request-context';
 import type { PrismaService } from '../../src/infrastructure/prisma/prisma.service';
 import { UserRole } from '../../src/shared/types/role';
@@ -23,10 +23,7 @@ describe('Security events on PostgreSQL', () => {
 	let events: SecurityEventService;
 	let sessions: AuthSessionService;
 	let auth: AuthService;
-	const mail = {
-		sendVerificationEmail: jest.fn(),
-		sendPasswordResetEmail: jest.fn(),
-	};
+	let outbox: ReturnType<typeof createOutbox>;
 	const inRequest = <T>(work: () => Promise<T>) =>
 		requestContext.run(
 			{
@@ -43,11 +40,12 @@ describe('Security events on PostgreSQL', () => {
 		prisma = createPrisma();
 		events = new SecurityEventService(prisma, config);
 		sessions = new AuthSessionService(prisma, jwt, config, events);
+		outbox = createOutbox(prisma, config);
 		auth = new AuthService(
 			prisma,
 			new UserService(prisma),
 			sessions,
-			mail as unknown as MailService,
+			outbox.queue,
 			config,
 			events,
 		);
@@ -125,7 +123,8 @@ describe('Security events on PostgreSQL', () => {
 	it('3B-4: records a completed password reset and the revocation of every session', async () => {
 		const user = await createUser(prisma);
 		await auth.forgotPassword(user.email);
-		const sent = mail.sendPasswordResetEmail.mock.calls.at(-1) as [
+		await outbox.deliver();
+		const sent = outbox.mail.sendPasswordResetEmail.mock.calls.at(-1) as [
 			string,
 			string,
 		];

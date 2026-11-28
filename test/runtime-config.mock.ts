@@ -58,6 +58,10 @@ export const syntheticConfig: RuntimeEnvironment = {
 	S3_ENDPOINT: '',
 	S3_ACCESS_KEY_ID: '',
 	S3_SECRET_ACCESS_KEY: '',
+	APP_ROLE: 'all',
+	WORKER_POLL_MS: 1000,
+	WORKER_CONCURRENCY: 4,
+	JOB_RETENTION_DAYS: 7,
 };
 export const runtimeConfigMock = {
 	get: jest.fn((key: keyof RuntimeEnvironment) => syntheticConfig[key]),

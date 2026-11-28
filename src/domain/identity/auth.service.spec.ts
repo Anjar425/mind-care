@@ -4,9 +4,8 @@ import { Test, TestingModule } from '@nestjs/testing';
 import * as bcrypt from 'bcrypt';
 import { PrismaService } from '@/infrastructure/prisma/prisma.service';
 import { UserService } from '@/domain/identity/user.service';
-import { MailService } from '@/infrastructure/mail/mail.service';
+import { JobQueue } from '@/infrastructure/jobs/job-queue';
 import { UserRole } from '@/shared/types/role';
-import { hashToken } from '@/domain/identity/token.util';
 import { account, createPrismaMock } from '../../../test/auth-mocks';
 import { AuthService } from './auth.service';
 import { AuthSessionService } from './auth-session.service';
@@ -18,19 +17,15 @@ describe('AuthService', () => {
 	let prisma: ReturnType<typeof createPrismaMock>;
 	let logError: jest.SpyInstance;
 	let users: jest.Mocked<
-		Pick<UserService, 'register' | 'findForAuthentication'>
+		Pick<
+			UserService,
+			'prepareRegistration' | 'register' | 'findForAuthentication'
+		>
 	>;
 	let sessions: jest.Mocked<
 		Pick<AuthSessionService, 'create' | 'rotate' | 'revoke'>
 	>;
-	let mail: jest.Mocked<
-		Pick<
-			MailService,
-			| 'sendVerificationEmail'
-			| 'sendPasswordResetEmail'
-			| 'sendAccountExistsEmail'
-		>
-	>;
+	let jobs: jest.Mocked<Pick<JobQueue, 'enqueue'>>;
 	const password = 'Passw0rd123';
 	const user = { ...account, password: bcrypt.hashSync(password, 4) };
 	const dto = {
@@ -43,13 +38,13 @@ describe('AuthService', () => {
 
 	beforeEach(async () => {
 		prisma = createPrismaMock();
-		users = { register: jest.fn(), findForAuthentication: jest.fn() };
-		sessions = { create: jest.fn(), rotate: jest.fn(), revoke: jest.fn() };
-		mail = {
-			sendVerificationEmail: jest.fn(),
-			sendPasswordResetEmail: jest.fn(),
-			sendAccountExistsEmail: jest.fn(),
+		users = {
+			prepareRegistration: jest.fn(),
+			register: jest.fn(),
+			findForAuthentication: jest.fn(),
 		};
+		sessions = { create: jest.fn(), rotate: jest.fn(), revoke: jest.fn() };
+		jobs = { enqueue: jest.fn().mockResolvedValue(true) };
 		logError = jest
 			.spyOn(Logger.prototype, 'error')
 			.mockImplementation(() => undefined);
@@ -61,7 +56,8 @@ describe('AuthService', () => {
 				{ provide: PrismaService, useValue: prisma },
 				{ provide: UserService, useValue: users },
 				{ provide: AuthSessionService, useValue: sessions },
-				{ provide: MailService, useValue: mail },
+				// No MailService: requests only queue email; the worker sends it.
+				{ provide: JobQueue, useValue: jobs },
 			],
 		}).compile();
 		service = module.get(AuthService);
@@ -73,7 +69,12 @@ describe('AuthService', () => {
 	});
 
 	describe('registration that does not reveal accounts (API-001)', () => {
-		const flush = () => new Promise((done) => setImmediate(done));
+		const prepared = {
+			email: 'user@example.com',
+			name: 'Example User',
+			role: UserRole.USER,
+			passwordHash: '$2b$10$synthetic',
+		};
 		const outcome = (created: boolean, verified: boolean) => ({
 			created,
 			account: {
@@ -83,69 +84,66 @@ describe('AuthService', () => {
 				emailVerifiedAt: verified ? new Date() : null,
 			},
 		});
-		let verification: jest.SpyInstance;
+		const queued = (kind: string) =>
+			[
+				expect.any(Object) as unknown,
+				'email.send',
+				{ kind, userId: user.id },
+				{ dedupeKey: `${kind}:${user.id}` },
+			] as const;
 		beforeEach(() => {
-			verification = jest
-				.spyOn(service, 'sendVerificationEmail')
-				.mockResolvedValue(undefined);
+			users.prepareRegistration.mockResolvedValue(prepared);
 		});
 
 		it.each([UserRole.USER, UserRole.EXPERT])(
-			'should create the account and send a verification link when the email is new (%p)',
+			'should create the account and queue its verification email in one transaction (%p)',
 			async (role) => {
 				users.register.mockResolvedValue(outcome(true, false));
 				await expect(
 					service.register(dto, role),
 				).resolves.toBeUndefined();
-				expect(users.register).toHaveBeenCalledWith({
+				expect(users.prepareRegistration).toHaveBeenCalledWith({
 					name: dto.name,
 					email: 'user@example.com',
 					password,
 					role,
 				});
-				await flush();
-				expect(verification).toHaveBeenCalledWith('user@example.com');
-				expect(mail.sendAccountExistsEmail).not.toHaveBeenCalled();
+				expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+				expect(users.register).toHaveBeenCalledWith(
+					expect.any(Object),
+					prepared,
+				);
+				expect(jobs.enqueue).toHaveBeenCalledWith(...queued('VERIFY'));
+				// Same transaction: the account and its email job commit or roll back together.
+				expect(jobs.enqueue.mock.calls[0][0]).toBe(
+					users.register.mock.calls[0][0],
+				);
 			},
 		);
 
-		it('should answer exactly like a new sign-up and notify the owner when the email is verified', async () => {
+		it('should answer exactly like a new sign-up and queue an account notice when the email is verified', async () => {
 			users.register.mockResolvedValue(outcome(true, false));
 			const fresh = await service.register(dto, UserRole.USER);
 			users.register.mockResolvedValue(outcome(false, true));
 			const existing = await service.register(dto, UserRole.EXPERT);
 			expect(existing).toEqual(fresh);
-			await flush();
-			expect(mail.sendAccountExistsEmail).toHaveBeenCalledWith(
-				'user@example.com',
-				user.name,
+			expect(jobs.enqueue).toHaveBeenLastCalledWith(
+				...queued('ACCOUNT_EXISTS'),
 			);
-			expect(verification).toHaveBeenCalledTimes(1);
 		});
 
-		it('should resend the verification link instead of a notice when the existing account is unverified', async () => {
+		it('should queue a fresh verification link when the existing account is unverified', async () => {
 			users.register.mockResolvedValue(outcome(false, false));
 			await service.register(dto, UserRole.USER);
-			await flush();
-			expect(verification).toHaveBeenCalledWith('user@example.com');
-			expect(mail.sendAccountExistsEmail).not.toHaveBeenCalled();
+			expect(jobs.enqueue).toHaveBeenCalledWith(...queued('VERIFY'));
 		});
 
-		it('should keep the response and hide the address when the notice cannot be sent', async () => {
-			users.register.mockResolvedValue(outcome(false, true));
-			mail.sendAccountExistsEmail.mockRejectedValue(
-				new Error('SMTP rejected user@example.com'),
-			);
+		it('should not keep an account whose email job could not be queued', async () => {
+			users.register.mockResolvedValue(outcome(true, false));
+			jobs.enqueue.mockRejectedValue(new Error('queue unavailable'));
 			await expect(
 				service.register(dto, UserRole.USER),
-			).resolves.toBeUndefined();
-			await flush();
-			expect(logError).toHaveBeenCalledWith(
-				'Account notice could not be completed',
-			);
-			expect(JSON.stringify(logError.mock.calls)).not.toContain(
-				'example.com',
-			);
+			).rejects.toThrow();
 		});
 	});
 
@@ -153,6 +151,7 @@ describe('AuthService', () => {
 		await expect(service.register(dto, UserRole.ADMIN)).rejects.toThrow(
 			'Unsupported registration type',
 		);
+		expect(users.prepareRegistration).not.toHaveBeenCalled();
 		expect(users.register).not.toHaveBeenCalled();
 	});
 
@@ -275,55 +274,45 @@ describe('AuthService', () => {
 				'user@example.com',
 			);
 			expect(prisma.$transaction).not.toHaveBeenCalled();
+			expect(jobs.enqueue).not.toHaveBeenCalled();
 		},
 	);
 
-	it('should hash and persist a reset token when an eligible account requests recovery', async () => {
+	it('should queue a reset email (token issued at send time) when an account requests recovery', async () => {
 		users.findForAuthentication.mockResolvedValue(user);
 		await service.forgotPassword(dto.email);
-		expect(mail.sendPasswordResetEmail).toHaveBeenCalledWith(
-			'user@example.com',
-			expect.stringMatching(/^[a-f0-9]{64}$/),
-			user.name,
+		expect(jobs.enqueue).toHaveBeenCalledWith(
+			prisma,
+			'email.send',
+			{ kind: 'RESET', userId: user.id },
+			{ dedupeKey: `RESET:${user.id}` },
 		);
-		const sentToken: unknown = mail.sendPasswordResetEmail.mock.calls[0][1];
-		expect(typeof sentToken).toBe('string');
-		if (typeof sentToken !== 'string')
-			throw new Error('Missing synthetic token');
-		expect(prisma.passwordResetToken.create).toHaveBeenCalledWith({
-			data: {
-				userId: user.id,
-				tokenHash: hashToken(sentToken),
-				expiresAt: expect.any(Date) as unknown,
-			},
-		});
+		// No token exists before the worker sends the email.
+		expect(prisma.passwordResetToken.create).not.toHaveBeenCalled();
 	});
 
-	it('should issue a verification token when email is unverified', async () => {
+	it('should queue a verification email when the account is unverified', async () => {
 		users.findForAuthentication.mockResolvedValue({
 			...user,
 			emailVerifiedAt: null,
 		});
 		await service.sendVerificationEmail(dto.email);
-		expect(prisma.emailVerificationToken.updateMany).toHaveBeenCalledWith(
-			expect.objectContaining({
-				where: { userId: user.id, usedAt: null },
-			}),
+		expect(jobs.enqueue).toHaveBeenCalledWith(
+			prisma,
+			'email.send',
+			{ kind: 'VERIFY', userId: user.id },
+			{ dedupeKey: `VERIFY:${user.id}` },
 		);
-		expect(mail.sendVerificationEmail).toHaveBeenCalledWith(
-			'user@example.com',
-			expect.any(String) as unknown,
-			user.name,
-		);
+		expect(prisma.emailVerificationToken.create).not.toHaveBeenCalled();
 	});
 
-	it('should avoid issuing another verification token when email is already verified', async () => {
+	it('should queue nothing when the email is already verified', async () => {
 		users.findForAuthentication.mockResolvedValue({
 			...user,
 			emailVerifiedAt: new Date(),
 		});
 		await service.sendVerificationEmail(user.email);
-		expect(prisma.emailVerificationToken.create).not.toHaveBeenCalled();
+		expect(jobs.enqueue).not.toHaveBeenCalled();
 	});
 
 	it.each(['sendVerificationEmail', 'forgotPassword'] as const)(

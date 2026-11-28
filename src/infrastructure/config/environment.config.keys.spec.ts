@@ -1,4 +1,4 @@
-import { validateEnvironment } from './environment.config';
+import { appRoleOf, runsJobs, validateEnvironment } from './environment.config';
 
 const ACCESS = 'synthetic-access-secret-at-least-32-bytes';
 const REFRESH = 'synthetic-refresh-secret-at-least-32-bytes';
@@ -136,5 +136,47 @@ describe('validateEnvironment object storage', () => {
 		expect(() => validateEnvironment({ ...base(), ...overrides })).toThrow(
 			key,
 		);
+	});
+});
+
+describe('validateEnvironment job worker settings', () => {
+	it('should default to one process that serves HTTP and runs jobs', () => {
+		expect(validateEnvironment(base())).toEqual(
+			expect.objectContaining({
+				APP_ROLE: 'all',
+				WORKER_POLL_MS: 1000,
+				WORKER_CONCURRENCY: 4,
+				JOB_RETENTION_DAYS: 7,
+			}),
+		);
+	});
+
+	it.each(['api', 'worker'])('should accept APP_ROLE=%s', (role) => {
+		expect(
+			validateEnvironment({ ...base(), APP_ROLE: role }).APP_ROLE,
+		).toBe(role);
+	});
+
+	it.each([
+		['APP_ROLE', 'scheduler'],
+		['WORKER_POLL_MS', '100'],
+		['WORKER_CONCURRENCY', '0'],
+		['WORKER_CONCURRENCY', '64'],
+		['JOB_RETENTION_DAYS', '365'],
+	])('should reject %s=%s', (key, value) => {
+		expect(() => validateEnvironment({ ...base(), [key]: value })).toThrow(
+			key,
+		);
+	});
+
+	it('should read the role before validation and fall back to all', () => {
+		expect(appRoleOf({ APP_ROLE: 'api' })).toBe('api');
+		expect(appRoleOf({ APP_ROLE: 'bogus' })).toBe('all');
+		expect(appRoleOf({})).toBe('all');
+		expect([runsJobs('all'), runsJobs('worker'), runsJobs('api')]).toEqual([
+			true,
+			true,
+			false,
+		]);
 	});
 });

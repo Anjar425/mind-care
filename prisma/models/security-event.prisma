@@ -9,6 +9,7 @@ enum SecurityEventType {
     PASSWORD_RESET_COMPLETED
     EMAIL_VERIFIED
     CREDENTIAL_REVIEWED
+    EMAIL_DELIVERY_FAILED
 }
 
 /// Append-only audit of security-relevant actions. User ids are plain columns (no foreign

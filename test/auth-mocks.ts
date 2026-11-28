@@ -4,6 +4,7 @@ export function createPrismaMock() {
 			findUnique: jest.fn<Promise<unknown>, [unknown]>(),
 			findMany: jest.fn<Promise<unknown>, [unknown]>(),
 			create: jest.fn<Promise<unknown>, [unknown]>(),
+			createMany: jest.fn<Promise<unknown>, [unknown]>(),
 			update: jest.fn<Promise<unknown>, [unknown]>(),
 			updateMany: jest.fn<Promise<unknown>, [unknown]>(),
 			delete: jest.fn<Promise<unknown>, [unknown]>(),

@@ -2,6 +2,7 @@ import { createServer, type Server } from 'node:http';
 import {
 	collectDefaultMetrics,
 	Counter,
+	Gauge,
 	Histogram,
 	Registry,
 } from 'prom-client';
@@ -34,8 +35,34 @@ export const metrics = {
 	}),
 	jobRuns: new Counter({
 		name: 'job_runs_total',
-		help: 'Scheduled job ticks by job and result',
+		help: 'Scheduled job ticks and queued job attempts by job and result',
 		labelNames: ['job', 'result'] as const,
+		registers: [metricsRegistry],
+	}),
+	jobsEnqueued: new Counter({
+		name: 'jobs_enqueued_total',
+		help: 'Jobs added to the queue, by type (duplicates of a pending job are not counted)',
+		labelNames: ['type'] as const,
+		registers: [metricsRegistry],
+	}),
+	jobDuration: new Histogram({
+		name: 'job_duration_seconds',
+		help: 'Time a queued job attempt took, by type',
+		labelNames: ['type'] as const,
+		buckets: [0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60],
+		registers: [metricsRegistry],
+	}),
+	jobQueueLag: new Histogram({
+		name: 'job_queue_lag_seconds',
+		help: 'Delay between a job becoming runnable and a worker claiming it, by type',
+		labelNames: ['type'] as const,
+		buckets: [0.1, 0.5, 1, 2, 5, 10, 30, 60, 300],
+		registers: [metricsRegistry],
+	}),
+	jobQueueDepth: new Gauge({
+		name: 'job_queue_depth',
+		help: 'Queued, running and dead jobs by type and status (refreshed by the worker)',
+		labelNames: ['type', 'status'] as const,
 		registers: [metricsRegistry],
 	}),
 	emailSendFailures: new Counter({

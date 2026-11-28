@@ -67,7 +67,32 @@ export interface RuntimeEnvironment {
 	// Empty: the AWS default credential chain is used.
 	S3_ACCESS_KEY_ID: string;
 	S3_SECRET_ACCESS_KEY: string;
+	// Which work this process does: HTTP API, background jobs, or both (default, one process).
+	APP_ROLE: AppRole;
+	// Idle poll interval of the job worker (it backs off to 5 s while the queue is empty).
+	WORKER_POLL_MS: number;
+	// Jobs one worker process runs at the same time.
+	WORKER_CONCURRENCY: number;
+	// Finished (succeeded/cancelled) jobs are deleted after this many days; dead ones after 30.
+	JOB_RETENTION_DAYS: number;
 }
+
+export const APP_ROLES = ['all', 'api', 'worker'] as const;
+export type AppRole = (typeof APP_ROLES)[number];
+
+/**
+ * The process role, read before the Nest container exists (module wiring depends on it).
+ * An invalid value falls back to 'all' here; full validation still rejects it at startup.
+ */
+export function appRoleOf(env: NodeJS.ProcessEnv = process.env): AppRole {
+	const role = env.APP_ROLE ?? 'all';
+	return (APP_ROLES as readonly string[]).includes(role)
+		? (role as AppRole)
+		: 'all';
+}
+
+/** True for the roles that run the job worker and the scheduler. */
+export const runsJobs = (role: AppRole): boolean => role !== 'api';
 
 // Errors identify settings, never their submitted values.
 export function validateEnvironment(
@@ -247,6 +272,12 @@ export function validateEnvironment(
 		].includes(logLevel)
 	)
 		invalid.add('LOG_LEVEL');
+	const appRole = raw.APP_ROLE ?? 'all';
+	if (
+		typeof appRole !== 'string' ||
+		!(APP_ROLES as readonly string[]).includes(appRole)
+	)
+		invalid.add('APP_ROLE');
 	const swagger = raw.SWAGGER_MODE ?? (production ? 'off' : 'public');
 	if (swagger !== 'public' && swagger !== 'off') invalid.add('SWAGGER_MODE');
 	const config: RuntimeEnvironment = {
@@ -385,6 +416,10 @@ export function validateEnvironment(
 		S3_ENDPOINT: optionalText('S3_ENDPOINT'),
 		S3_ACCESS_KEY_ID: optionalText('S3_ACCESS_KEY_ID'),
 		S3_SECRET_ACCESS_KEY: optionalText('S3_SECRET_ACCESS_KEY'),
+		APP_ROLE: appRole as AppRole,
+		WORKER_POLL_MS: bounded('WORKER_POLL_MS', 1000, 250, 10000),
+		WORKER_CONCURRENCY: bounded('WORKER_CONCURRENCY', 4, 1, 32),
+		JOB_RETENTION_DAYS: bounded('JOB_RETENTION_DAYS', 7, 1, 90),
 	};
 	if (!hexKey(config.CREDENTIAL_LOOKUP_KEY))
 		invalid.add('CREDENTIAL_LOOKUP_KEY');

@@ -4,7 +4,7 @@ import { AuthSessionService } from '../../src/domain/identity/auth-session.servi
 import { AuthService } from '../../src/domain/identity/auth.service';
 import { UserService } from '../../src/domain/identity/user.service';
 import { UserRole } from '../../src/shared/types/role';
-import type { MailService } from '../../src/infrastructure/mail/mail.service';
+import { createOutbox } from './outbox';
 import type { PrismaService } from '../../src/infrastructure/prisma/prisma.service';
 import { createPrisma, createUser, dbConfig, resetData } from './support';
 import { SecurityEventService } from '../../src/domain/security-events/security-event.service';
@@ -15,20 +15,18 @@ describe('Auth sessions on PostgreSQL', () => {
 	let prisma: PrismaService;
 	let sessions: AuthSessionService;
 	let auth: AuthService;
-	const mail = {
-		sendVerificationEmail: jest.fn(),
-		sendPasswordResetEmail: jest.fn(),
-	};
+	let outbox: ReturnType<typeof createOutbox>;
 
 	beforeAll(() => {
 		prisma = createPrisma();
 		const events = new SecurityEventService(prisma, config);
 		sessions = new AuthSessionService(prisma, jwt, config, events);
+		outbox = createOutbox(prisma, config);
 		auth = new AuthService(
 			prisma,
 			new UserService(prisma),
 			sessions,
-			mail as unknown as MailService,
+			outbox.queue,
 			config,
 			events,
 		);
@@ -91,12 +89,10 @@ describe('Auth sessions on PostgreSQL', () => {
 		);
 
 		await auth.forgotPassword(user.email);
-		expect(mail.sendPasswordResetEmail).toHaveBeenCalledTimes(1);
-		const [[, rawToken]] = mail.sendPasswordResetEmail.mock.calls as [
-			string,
-			string,
-			string,
-		][];
+		await outbox.deliver();
+		expect(outbox.mail.sendPasswordResetEmail).toHaveBeenCalledTimes(1);
+		const [[, rawToken]] = outbox.mail.sendPasswordResetEmail.mock
+			.calls as [string, string, string][];
 
 		const results = await Promise.allSettled([
 			auth.resetPassword(rawToken, 'NewPassw0rd123'),

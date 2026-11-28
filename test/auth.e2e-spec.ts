@@ -35,6 +35,9 @@ import { MailService } from '@/infrastructure/mail/mail.service';
 import { UserRole } from '@/shared/types/role';
 import { ResponseInterceptor } from '@/api/common/interceptors/response.interceptor';
 import { createAuthMemoryStore } from './auth-memory-store';
+import { createMemoryJobQueue } from './memory-job-queue';
+import { AccountEmailService } from '@/domain/identity/account-email.service';
+import { JobQueue } from '@/infrastructure/jobs/job-queue';
 import { securityEventsProvider } from './security-events.mock';
 
 @Controller('auth-test')
@@ -52,6 +55,7 @@ describe('Authentication HTTP (isolated DB/mail adapters)', () => {
 	let logError: jest.SpyInstance;
 	let module: TestingModule;
 	let store: ReturnType<typeof createAuthMemoryStore>;
+	let jobs: ReturnType<typeof createMemoryJobQueue>;
 	let jwt: JwtService;
 	let mail: jest.Mocked<
 		Pick<
@@ -66,6 +70,7 @@ describe('Authentication HTTP (isolated DB/mail adapters)', () => {
 
 	beforeEach(async () => {
 		store = createAuthMemoryStore(passwordHash);
+		jobs = createMemoryJobQueue();
 		mail = {
 			sendVerificationEmail: jest.fn(),
 			sendPasswordResetEmail: jest.fn(),
@@ -86,6 +91,7 @@ describe('Authentication HTTP (isolated DB/mail adapters)', () => {
 				AuthService,
 				AuthSessionService,
 				UserService,
+				AccountEmailService,
 				JwtStrategy,
 				RefreshStrategy,
 				JwtAuthGuard,
@@ -93,6 +99,7 @@ describe('Authentication HTTP (isolated DB/mail adapters)', () => {
 				ResponseInterceptor,
 				{ provide: PrismaService, useValue: store.prisma },
 				{ provide: MailService, useValue: mail },
+				{ provide: JobQueue, useValue: jobs.queue },
 			],
 		}).compile();
 		jwt = module.get(JwtService);
@@ -167,11 +174,15 @@ describe('Authentication HTTP (isolated DB/mail adapters)', () => {
 		},
 	);
 
-	// Registration emails are sent after the response; let them finish.
-	const settle = async () => {
-		for (let i = 0; i < 10; i++)
-			await new Promise((done) => setImmediate(done));
-	};
+	// Requests only queue email (outbox); run the queued jobs the way the worker would.
+	const settle = () =>
+		jobs.drain((_type, payload) => {
+			if (payload.kind === 'CREDENTIAL_REMINDER')
+				throw new Error('No reminders in auth tests');
+			return module
+				.get(AccountEmailService)
+				.send(payload.kind, payload.userId);
+		});
 	const registrationReceived = {
 		statusCode: 201,
 		message: 'Registration received; check your email to continue',
@@ -188,6 +199,9 @@ describe('Authentication HTTP (isolated DB/mail adapters)', () => {
 			})
 			.expect(201);
 		expect(response.body).toEqual(registrationReceived);
+		// Nothing is sent inside the request; the email waits in the queue.
+		expect(mail.sendVerificationEmail).not.toHaveBeenCalled();
+		expect(jobs.pending).toHaveLength(1);
 		const created = [...store.users.values()].find(
 			(row) => row.email === 'new@example.com',
 		);
@@ -444,6 +458,7 @@ describe('Authentication HTTP (isolated DB/mail adapters)', () => {
 				.post('/api/v1/auth/send-verification')
 				.send({ email })
 				.expect(200);
+			await settle();
 			const token = mail.sendVerificationEmail.mock.calls[0][1];
 			await request(app.getHttpServer())
 				.get(`/api/v1/auth/verify?token=${token}`)
@@ -461,6 +476,7 @@ describe('Authentication HTTP (isolated DB/mail adapters)', () => {
 			.post('/api/v1/auth/forgot-password')
 			.send({ email: 'user@example.com' })
 			.expect(200);
+		await settle();
 		const token = mail.sendPasswordResetEmail.mock.calls[0][1];
 		await request(app.getHttpServer())
 			.post('/api/v1/auth/reset-password')
@@ -482,6 +498,7 @@ describe('Authentication HTTP (isolated DB/mail adapters)', () => {
 			.post('/api/v1/auth/forgot-password')
 			.send({ email: ' USER@Example.com ' })
 			.expect(200);
+		await settle();
 		const token = mail.sendPasswordResetEmail.mock.calls[0][1];
 		const response = await request(app.getHttpServer())
 			.post('/api/v1/auth/reset-password')
@@ -543,6 +560,7 @@ describe('Authentication HTTP (isolated DB/mail adapters)', () => {
 			.post('/api/v1/auth/send-verification')
 			.send({ email: ' USER@Example.com ' })
 			.expect(200);
+		await settle();
 		const token = mail.sendVerificationEmail.mock.calls[0][1];
 		await request(app.getHttpServer())
 			.get('/api/v1/auth/verify')
@@ -571,6 +589,10 @@ describe('Authentication HTTP (isolated DB/mail adapters)', () => {
 			.send({ email: 'user@example.com' })
 			.expect(200);
 		expect(known.body).toEqual(unknown.body);
+		// SMTP is not touched by the request: only the known account queued a job.
+		expect(mail.sendPasswordResetEmail).not.toHaveBeenCalled();
+		expect(jobs.pending).toHaveLength(1);
+		await expect(settle()).rejects.toThrow('PRIVATE_SMTP_TOKEN');
 		expect(JSON.stringify(logError.mock.calls)).not.toContain(
 			'PRIVATE_SMTP_TOKEN',
 		);

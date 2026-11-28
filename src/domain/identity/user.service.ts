@@ -7,12 +7,13 @@ import {
 
 import { PrismaService } from '@/infrastructure/prisma/prisma.service';
 import * as bcrypt from 'bcrypt';
+import type { Prisma } from '../../infrastructure/prisma/generated/client';
 import type {
 	CreateUserInput,
+	PreparedRegistration,
 	RegistrationOutcome,
 	UpdateUserInput,
 } from './identity.types';
-import { hasDatabaseCode } from '../../infrastructure/prisma/transaction';
 import {
 	assertPassword,
 	normalizeEmail,
@@ -30,36 +31,50 @@ export class UserService {
 	constructor(private readonly prismaService: PrismaService) {}
 
 	/**
-	 * Public sign-up that does not reveal whether the email is registered (API-001): the password
-	 * is hashed in every case (bcrypt dominates the time), and an existing account, including one
-	 * that wins a concurrent insert, is returned instead of a 409. The caller decides which email to
-	 * send; the HTTP response is the same either way.
+	 * Validates and hashes sign-up input before any transaction starts, so the slow bcrypt step
+	 * never holds a database transaction open. Runs for new and existing emails alike, which
+	 * keeps both registration paths the same length (API-001).
 	 */
-	async register(input: CreateUserInput): Promise<RegistrationOutcome> {
+	async prepareRegistration(
+		input: CreateUserInput,
+	): Promise<PreparedRegistration> {
 		assertPassword(input.password);
-		const email = normalizeEmail(input.email);
-		const hashedPassword = await bcrypt.hash(input.password, 10);
-		const existing = await this.findExisting(email);
+		return {
+			email: normalizeEmail(input.email),
+			name: input.name,
+			role: input.role,
+			passwordHash: await bcrypt.hash(input.password, 10),
+		};
+	}
+
+	/**
+	 * Inserts the account or finds the existing one, inside the caller's transaction, so the
+	 * follow-up email job commits with it. A duplicate never raises (skipDuplicates is ON
+	 * CONFLICT DO NOTHING), so the transaction stays usable; a concurrent sign-up that wins
+	 * surfaces as a serialization failure that the identity transaction policy retries.
+	 */
+	async register(
+		tx: Prisma.TransactionClient,
+		prepared: PreparedRegistration,
+	): Promise<RegistrationOutcome> {
+		const existing = await this.findExisting(prepared.email, tx);
 		if (existing) return { created: false, account: existing };
-		try {
-			const account = await this.prismaService.user.create({
-				data: {
-					email,
-					name: input.name,
-					password: hashedPassword,
-					role: input.role,
+		const inserted = await tx.user.createMany({
+			data: [
+				{
+					email: prepared.email,
+					name: prepared.name,
+					password: prepared.passwordHash,
+					role: prepared.role,
 					createdAt: new Date(),
 				},
-				select: REGISTRATION_SELECT,
-			});
-			return { created: true, account };
-		} catch (error: unknown) {
-			if (hasDatabaseCode(error, 'P2002')) {
-				const raced = await this.findExisting(email);
-				if (raced) return { created: false, account: raced };
-			}
-			this.rethrowWriteError(error);
-		}
+			],
+			skipDuplicates: true,
+		});
+		const account = await this.findExisting(prepared.email, tx);
+		if (!account)
+			throw new ConflictException('Account identity already exists');
+		return { created: inserted.count === 1, account };
 	}
 
 	async findForAuthentication(email: string) {
@@ -159,8 +174,11 @@ export class UserService {
 	}
 
 	/** First account whose canonical email matches, including legacy case/whitespace variants. */
-	private async findExisting(email: string) {
-		const candidates = await this.prismaService.user.findMany({
+	private async findExisting(
+		email: string,
+		db: Prisma.TransactionClient | PrismaService = this.prismaService,
+	) {
+		const candidates = await db.user.findMany({
 			where: { email: { contains: email, mode: 'insensitive' } },
 			select: REGISTRATION_SELECT,
 		});
