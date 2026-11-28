@@ -118,11 +118,14 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: docs/openapi.json is up to date
         run: pnpm openapi:check
+      # Written inside the workspace: oasdiff runs as a Docker container action, and the runner
+      # mounts only the workspace into it (not $RUNNER_TEMP), so paths must be workspace-relative.
       - name: Fetch base branch contract
         id: base
         if: github.event_name == 'pull_request'
         run: |
-          if git show "origin/${{ github.base_ref }}:docs/openapi.json" > "$RUNNER_TEMP/base-openapi.json" 2>/dev/null; then
+          mkdir -p .ci
+          if git show "origin/${{ github.base_ref }}:docs/openapi.json" > .ci/base-openapi.json 2>/dev/null; then
             echo "exists=true" >> "$GITHUB_OUTPUT"
           else
             echo "exists=false" >> "$GITHUB_OUTPUT"
@@ -134,7 +137,7 @@ jobs:
           !contains(github.event.pull_request.labels.*.name, 'breaking-change')
         uses: oasdiff/oasdiff-action/breaking@17214aea5113d728707fdd7d84bc811f4850fe3a # v0.1.22
         with:
-          base: ${{ runner.temp }}/base-openapi.json
+          base: .ci/base-openapi.json
           revision: docs/openapi.json
           fail-on: ERR
 
