@@ -223,6 +223,7 @@ Dependabot (`.github/dependabot.yml`) opens weekly npm and monthly Actions/Docke
 `pnpm audit` must stay clean. Current measures in `package.json` → `pnpm`:
 
 - `overrides`: `multer`, `glob` and `minimatch` are forced to patched versions until the packages that depend on them update.
+- `overrides`: `@prisma/config>effect` is raised to `^3.22.1` for GHSA-7589-6fvf-x4pw (ReDoS in `Schema.TemplateLiteral`). `@prisma/config` 7.10.1 pins `effect` 3.20.0 exactly. Only the Prisma CLI loads it (reading `prisma.config.ts` for `generate` and `migrate`); the running API never does. Remove the override once a Prisma 7.x release depends on `effect` ≥ 3.22.1.
 - `patchedDependencies`: `deepmerge@4.3.1` (pulled in by Jest and the Nest CLI) is patched in `patches/` to drop `__proto__`, `constructor` and `prototype` keys, because no upstream release fixes GHSA-gcqx-w48m-w2h4. That GHSA is listed in `auditConfig.ignoreGhsas` only because the version number cannot change.
 
 When Dependabot brings versions that fix these upstream, remove the matching override, patch and ignore entry.
