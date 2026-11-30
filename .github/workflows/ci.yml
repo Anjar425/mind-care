@@ -119,7 +119,7 @@ jobs:
           github.event_name == 'pull_request' &&
           steps.base.outputs.exists == 'true' &&
           !contains(github.event.pull_request.labels.*.name, 'breaking-change')
-        uses: oasdiff/oasdiff-action/breaking@17214aea5113d728707fdd7d84bc811f4850fe3a # v0.1.22
+        uses: oasdiff/oasdiff-action/breaking@533dbf3adf9462a3f4fe58bd61231c977d837342 # v0.2.3
         with:
           base: ${{ runner.temp }}/base-openapi.json
           revision: docs/openapi.json
